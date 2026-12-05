@@ -1,3 +1,14 @@
+<#
+.SYNOPSIS
+    PSRecon - PowerShell host & domain reconnaissance for authorized internal assessments and hardening audits.
+.DESCRIPTION
+    Enumerates host, user, network, logging, AV/EDR, SMB and Group Policy details on the local machine or a
+    remote host over WinRM. Read-only; the only active component is the optional TCP connect port scanner.
+    Use -Defense switches on individual functions to flip the warning colouring to a blue-team perspective.
+.NOTES
+    Requires PowerShell 3.0+ (CIM cmdlets). Some checks need administrative rights; domain checks need a
+    domain-joined host (ADSI is used, the RSAT ActiveDirectory module is optional).
+#>
 function Get-HostSummary
 {
     [CmdletBinding()]
@@ -171,6 +182,21 @@ function Get-PSExecPolicy
 }
 
 
+function Get-PSPolicyValue
+{
+    # Returns the first PowerShell policy registry entry found in either the native or Wow6432Node hive view.
+    [CmdletBinding()]
+    Param([string]$SubKey, [string]$Name)
+
+    foreach ($Base in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell', 'HKLM:\SOFTWARE\Wow6432Node\Policies\Microsoft\Windows\PowerShell')
+    {
+        $Value = Get-ItemProperty -Path "$Base\$SubKey" -Name $Name -ErrorAction SilentlyContinue
+        if ($Value) { return $Value }
+    }
+    return $null
+}
+
+
 function Get-PSLogging
 {
     [CmdletBinding()]
@@ -183,7 +209,8 @@ function Get-PSLogging
     Write-Host "`n"
     Write-Host "[*] PowerShell Logging Status`n" -ForegroundColor Cyan
 
-    $PSSBL = Get-ItemProperty -Path HKLM:SOFTWARE\Wow6432Node\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging -Name 'EnableScriptBlockLogging' -ErrorAction SilentlyContinue
+    # Policy keys live under SOFTWARE\Policies on 64-bit hosts; Wow6432Node is the 32-bit view. Check both.
+    $PSSBL = Get-PSPolicyValue -SubKey 'ScriptBlockLogging' -Name 'EnableScriptBlockLogging'
     if ($PSSBL)
     {
     
@@ -200,7 +227,7 @@ function Get-PSLogging
             }
         }
 
-        elseif ($PSSBL.EnableScriptBlackLogging -eq 0)
+        elseif ($PSSBL.EnableScriptBlockLogging -eq 0)
         {
             if ($Defense)
             {
@@ -228,7 +255,7 @@ function Get-PSLogging
         }
     }
 
-    $PSTrans = Get-ItemProperty -Path HKLM:SOFTWARE\Wow6432Node\Policies\Microsoft\Windows\PowerShell\Transcription -Name 'EnableTranscripting' -ErrorAction SilentlyContinue
+    $PSTrans = Get-PSPolicyValue -SubKey 'Transcription' -Name 'EnableTranscripting'
     if ($PSTrans)
     {
         if ($PSTrans.EnableTranscripting -eq 1)
@@ -271,7 +298,7 @@ function Get-PSLogging
         }
     }
 
-    $PSModLog = Get-ItemProperty -Path HKLM:SOFTWARE\Wow6432Node\Policies\Microsoft\Windows\PowerShell\ModuleLogging -Name "EnableModuleLogging" -ErrorAction SilentlyContinue
+    $PSModLog = Get-PSPolicyValue -SubKey 'ModuleLogging' -Name 'EnableModuleLogging'
     if ($PSModLog)
     {
         if ($PSModLog.EnableModuleLogging -eq 1)
@@ -423,8 +450,8 @@ function Get-AntiVirus
     Write-Host "`n"
     Write-Host "[*] AntiVirus Products`n" -ForegroundColor Cyan
     
-    $WinClientVers = @(".10.",".7.",".XP.",".Vista.")
-    $WinServerVers = @(".2000.",".2003.",".2008.",".2012.",".2016.")
+    $WinClientVers = @(".11.",".10.",".8.",".7.",".XP.",".Vista.")
+    $WinServerVers = @(".2000.",".2003.",".2008.",".2012.",".2016.",".2019.",".2022.",".2025.")
 
     if ($WinClientVers | Where-Object {$OSVersion -match $_})
     {
@@ -596,21 +623,20 @@ function Get-UnattendedInstallFile
                             (Join-Path $Env:WinDir "\System32\Sysprep\Panther\unattend.xml")
                         )
 
-    $SearchLocations | Where-Object { Test-Path $_ } | ForEach-Object {
-        $Out = New-Object PSObject
-        $Out | Add-Member Noteproperty 'UnattendPath' $_
+    $Out = $SearchLocations | Where-Object { Test-Path $_ } | ForEach-Object {
+        New-Object PSObject -Property @{ 'UnattendPath' = $_ }
     }
 
     if ($Out)
     {
         if ($Defense)
         {
-            Write-Warning $Out
+            $Out | ForEach-Object { Write-Warning $_.UnattendPath }
         }
 
         else
         {
-            Write-Output $Out    
+            Write-Output $Out
         }
     }
 
@@ -630,8 +656,19 @@ function Get-CachedGPPPassword
 
     Write-Host "[*] Searching for Cached GPP Passwords`n" -ForegroundColor Cyan
 
+    if (-not $env:USERDNSDOMAIN)
+    {
+        Write-Output "Host is not domain-joined; skipping SYSVOL search."
+        return
+    }
+
     $SysvolPath = "\\$env:USERDNSDOMAIN\SYSVOL"
-    $XMLFiles = Get-ChildItem -Path $SysvolPath -Recurse -Include *.xml
+    $XMLFiles = Get-ChildItem -Path $SysvolPath -Recurse -Include *.xml -ErrorAction SilentlyContinue
+    if (-not $XMLFiles)
+    {
+        Write-Output "No XML files readable under $SysvolPath."
+        return
+    }
 
     foreach ($file in $XMLFiles)
     {
@@ -651,7 +688,13 @@ function Get-GPPPasswordOnDC
 
     Write-Host "[*] Searching for GPP Passwords on Domain Controllers`n" -ForegroundColor Cyan
 
-    $DomainControllers = Get-ADDomainController -Filter * | Select-Object -ExpandProperty Name
+    if (-not (Get-Command Get-ADDomainController -ErrorAction SilentlyContinue))
+    {
+        Write-Warning "ActiveDirectory module not available; skipping DC GPP search (run Get-CachedGPPPassword locally instead)."
+        return
+    }
+
+    $DomainControllers = Get-ADDomainController -Filter * -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
 
     foreach ($DC in $DomainControllers)
     {
@@ -734,7 +777,36 @@ function Get-HostChecks
 
 function Get-DomainAdmins
 {
-    # ... existing code ...
+    [CmdletBinding()]
+    Param()
+
+    Write-Host "`n"
+    Write-Host "[*] Domain Admins`n" -ForegroundColor Cyan
+
+    if (-not $env:USERDNSDOMAIN)
+    {
+        Write-Output "Host is not domain-joined; skipping."
+        return
+    }
+
+    try
+    {
+        # ADSI works without the RSAT ActiveDirectory module.
+        $Searcher = New-Object System.DirectoryServices.DirectorySearcher
+        $Searcher.Filter = "(&(objectCategory=group)(cn=Domain Admins))"
+        $Group = $Searcher.FindOne()
+        if (-not $Group) { Write-Output "Domain Admins group not found."; return }
+
+        foreach ($MemberDN in $Group.Properties['member'])
+        {
+            $Member = [ADSI]"LDAP://$MemberDN"
+            Write-Output ("{0}\{1}" -f $env:USERDOMAIN, $Member.sAMAccountName)
+        }
+    }
+    catch
+    {
+        Write-Warning "Could not query Domain Admins: $($_.Exception.Message)"
+    }
 }
 
 
@@ -746,22 +818,9 @@ function Invoke-RemoteHostChecks
     )
 
     if (Test-Connection -ComputerName $ComputerName -Count 1 -Quiet) {
-        Invoke-Command -ComputerName $ComputerName -ScriptBlock {
-            Get-HostSummary
-            Get-HostIPAddress
-            Get-LocalUsers
-            Get-LocalAdmins
-            Get-PSExecPolicy
-            Get-NETVersions
-            Get-PowerShellVersions
-            Get-PSLogging
-            Get-SMBv1
-            Get-LAPS
-            Get-AntiVirus
-            Get-MappedDrives
-            Get-NetShares
-            Get-UnattendedInstallFile
-        }
+        # Functions defined in this file do not exist in the remote session, so run the
+        # script itself remotely (no arguments => local checks on that host).
+        Invoke-Command -ComputerName $ComputerName -FilePath $PSCommandPath
     } else {
         Write-Host "The computer $ComputerName is not reachable."
     }
@@ -793,9 +852,13 @@ function Get-EDRProducts
 
     Write-Host "[*] EDR Products`n" -ForegroundColor Cyan
 
-    $EDRList = @("CarbonBlack", "Bit9", "CrowdStrike", "SentinelOne", "Cylance", "Symantec", "McAfee", "Sophos", "Trend Micro")
-    $InstalledPrograms = Get-CimInstance -ClassName Win32_Product | 
-                          Select-Object -Property Name, Vendor
+    $EDRList = @("CarbonBlack", "Bit9", "CrowdStrike", "SentinelOne", "Cylance", "Symantec", "McAfee", "Trellix", "Sophos", "Trend Micro", "Cortex", "Palo Alto", "Elastic", "Huntress", "Rapid7", "Tanium", "Defender for Endpoint")
+    # Win32_Product triggers MSI consistency checks (slow, side effects); read the Uninstall keys instead.
+    $UninstallKeys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    $InstalledPrograms = Get-ItemProperty -Path $UninstallKeys -ErrorAction SilentlyContinue |
+                         Where-Object { $_.DisplayName } |
+                         Select-Object -Property @{n='Name';e={$_.DisplayName}}, @{n='Vendor';e={$_.Publisher}}
 
     foreach ($EDR in $EDRList) {
         $Match = $InstalledPrograms | Where-Object { $_.Name -like "*$EDR*" -or $_.Vendor -like "*$EDR*" }
@@ -882,10 +945,9 @@ function Get-NetworkPorts
 }
 
 # Main execution
-if ($args.Count -eq 0) {
-    # If no arguments, run local checks
-    Get-HostSummary
-    Get-HostIPAddress
+if ($args.Count -eq 0 -or $args[0] -eq 'local') {
+    # If no arguments, run the full local check set
+    Get-HostChecks
     Get-DomainAdmins
     Get-AntiVirusStatus
     Get-EDRProducts
@@ -900,12 +962,22 @@ if ($args.Count -eq 0) {
     } else {
         Write-Host "Note: GPP Password check skipped. Run as administrator to perform this check." -ForegroundColor Yellow
     }
+} elseif ($args[0] -in '-h','--help','help','/?') {
+    Write-Host @"
+PSRecon - Windows reconnaissance & hardening audit
+
+  .\PSRecon.ps1                          run all local checks
+  .\PSRecon.ps1 <ComputerName>           run all checks on a remote host (WinRM)
+  .\PSRecon.ps1 portscan <IP> <from> <to> TCP connect scan of a port range
+
+Load the functions without running anything:  . .\PSRecon.ps1 help | Out-Null; Get-HostChecks -Defense
+"@
 } elseif ($args[0] -eq "portscan") {
     # If first argument is "portscan", run port scan
     if ($args.Count -ge 4) {
-        Invoke-PortScan -TargetHost $args[1] -PortRange $args[2]..$args[3]
+        Invoke-PortScan -TargetHost $args[1] -PortRange ([int]$args[2]..[int]$args[3])
     } else {
-        Write-Host "Usage for port scan: .\host_info.ps1 portscan <TargetIP> <StartPort> <EndPort>" -ForegroundColor Yellow
+        Write-Host "Usage for port scan: .\PSRecon.ps1 portscan <TargetIP> <StartPort> <EndPort>" -ForegroundColor Yellow
     }
 } else {
     # If an argument is provided, assume it's a remote computer name
